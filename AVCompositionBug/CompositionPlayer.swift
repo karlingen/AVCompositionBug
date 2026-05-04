@@ -1,17 +1,41 @@
 import AVFoundation
 import Combine
 
+/// Three playback modes to isolate the bug.
+enum PlaybackMode: String, CaseIterable, Identifiable {
+    /// Play the streaming URL directly — no composition. Audio works.
+    case direct = "Direct (no composition)"
+    /// Wrap the streaming URL in an AVMutableComposition. Audio drops on iOS 26.
+    case streamingComposition = "Composition (streaming)"
+    /// Download the file first, then wrap in an AVMutableComposition. Audio works.
+    /// This proves the bytes are identical — the bug is in how AVMutableComposition
+    /// handles the HTTP transport layer, not the file content.
+    case downloadThenCompose = "Composition (download first)"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .direct: "Stream without composition — audio works ✅"
+        case .streamingComposition: "Stream through composition — audio drops ❌"
+        case .downloadThenCompose: "Same bytes + same composition, local file — audio works ✅"
+        }
+    }
+}
+
 /// Demonstrates the AVMutableComposition audio dropout bug on iOS 26.
 ///
-/// When a **streaming** AVURLAsset (containing both audio and video tracks) is
-/// wrapped in an AVMutableComposition by inserting its tracks individually, the
-/// audio silently drops out during playback. All observable properties report
-/// healthy values — the audio pipeline simply fails to produce output.
+/// When a streaming AVURLAsset served over HTTP/2 is wrapped in an
+/// AVMutableComposition, the audio silently drops out. The same file served
+/// over HTTP/1.1 works correctly. Three playback modes let you compare:
 ///
-/// Playing the same streaming AVURLAsset directly (without wrapping it in a
-/// composition) works correctly with no audio issues.
+/// 1. **Direct** — stream without composition → audio works
+/// 2. **Composition (streaming)** — stream through composition → audio drops ❌
+/// 3. **Composition (download first)** — download same URL, compose locally → audio works ✅
 ///
-/// This bug does NOT occur with local/downloaded assets — only streaming ones.
+/// Mode 3 is the key proof: same bytes, same composition code, but the file is
+/// local instead of streaming. This proves the bug is in AVMutableComposition's
+/// HTTP/2 data pipeline on iOS 26, not in the CDN or the file content.
 @MainActor
 final class CompositionPlayer: ObservableObject {
 
@@ -19,13 +43,9 @@ final class CompositionPlayer: ObservableObject {
 
     @Published var statusText = "Idle"
     @Published var isPlaying = false
-    @Published var useComposition = true
-    @Published var usePreciseTiming = true
-    @Published var useCustomHeaders = true
-    /// Must be a progressive-download MP4 URL (not HLS .m3u8).
-    /// HLS streams don't expose individual tracks via loadTracks(withMediaType:).
-    /// The bug occurs when streaming a progressive-download MP4 via AVMutableComposition.
-    @Published var videoURLString = "https://devstreaming-cdn.apple.com/videos/wwdc/2022/110379/3/072CE81E-54AA-400F-82CC-3667BB3549E1/downloads/wwdc2022-110379_sd.mp4"
+    @Published var isLoading = false
+    @Published var playbackMode: PlaybackMode = .streamingComposition
+    @Published var videoURLString = "https://cdn.plyr.io/static/demo/View_From_A_Blue_Moon_Trailer-1080p.mp4"
 
     private var cancellables = Set<AnyCancellable>()
     private var timeObserver: Any?
@@ -48,6 +68,9 @@ final class CompositionPlayer: ObservableObject {
     }
 
     func loadAndPlay() async {
+        isLoading = true
+        defer { isLoading = false }
+
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback)
             try AVAudioSession.sharedInstance().setActive(true)
@@ -61,21 +84,43 @@ final class CompositionPlayer: ObservableObject {
             return
         }
 
-        statusText = "Loading streaming asset…"
-
-        // Match the real-world app configuration:
-        // 1. PreferPreciseDurationAndTiming forces precise duration loading
-        // 2. Custom HTTP headers via the private AVURLAssetHTTPHeaderFieldsKey
-        var options: [String: Any] = [:]
-        if usePreciseTiming {
-            options[AVURLAssetPreferPreciseDurationAndTimingKey] = true
-        }
-        if useCustomHeaders {
-            options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": "TestApp/1.0"]
-        }
-        let asset = AVURLAsset(url: url, options: options)
-
         do {
+            let asset: AVURLAsset
+
+            if playbackMode == .downloadThenCompose {
+                // Download the remote file to a local temp file first.
+                // Progress updates are yielded via AsyncStream so the main actor
+                // can process them while the download is in flight.
+                statusText = "Starting download…"
+                var localURL: URL?
+                for await progress in Self.downloadWithProgress(url) {
+                    switch progress {
+                    case .downloading(let bytes, let total):
+                        let downloadedMB = String(format: "%.1f", Double(bytes) / 1_000_000)
+                        if total > 0 {
+                            let totalMB = String(format: "%.1f", Double(total) / 1_000_000)
+                            let pct = Int(Double(bytes) / Double(total) * 100)
+                            statusText = "Downloading… \(downloadedMB)/\(totalMB) MB (\(pct)%)"
+                        } else {
+                            statusText = "Downloading… \(downloadedMB) MB"
+                        }
+                    case .completed(let fileURL):
+                        localURL = fileURL
+                    case .failed(let error):
+                        throw error
+                    }
+                }
+                guard let localURL else {
+                    statusText = "Error: Download produced no file"
+                    return
+                }
+                statusText = "Downloaded. Loading local asset…"
+                asset = AVURLAsset(url: localURL)
+            } else {
+                statusText = "Loading streaming asset…"
+                asset = AVURLAsset(url: url)
+            }
+
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
             let duration = try await asset.load(.duration)
@@ -85,38 +130,27 @@ final class CompositionPlayer: ObservableObject {
                 return
             }
 
-            statusText = "Tracks loaded (video: 1, audio: 1, duration: \(CMTimeGetSeconds(duration).formatted(.number.precision(.fractionLength(1))))s)"
-
+            let durationStr = CMTimeGetSeconds(duration).formatted(.number.precision(.fractionLength(1)))
             let assetToPlay: AVAsset
 
-            if useComposition {
-                // BUG PATH: Create an AVMutableComposition with the same audio + video tracks.
-                // This is a no-op trim (0 to full duration) — identical content, but wrapped
-                // in a composition. On iOS 26, this causes audio to silently drop out
-                // for STREAMING assets.
-                let composition = AVMutableComposition()
-                let fullRange = CMTimeRange(start: .zero, end: duration)
-
-                if let compVideoTrack = composition.addMutableTrack(
-                    withMediaType: .video,
-                    preferredTrackID: kCMPersistentTrackID_Invalid
-                ) {
-                    try compVideoTrack.insertTimeRange(fullRange, of: videoTrack, at: .zero)
-                }
-
-                if let compAudioTrack = composition.addMutableTrack(
-                    withMediaType: .audio,
-                    preferredTrackID: kCMPersistentTrackID_Invalid
-                ) {
-                    try compAudioTrack.insertTimeRange(fullRange, of: audioTrack, at: .zero)
-                }
-
-                assetToPlay = composition.copy() as! AVComposition
-                statusText = "▶ Streaming via AVMutableComposition (BUG — audio may drop)"
-            } else {
-                // WORKING PATH: Play the streaming asset directly.
+            switch playbackMode {
+            case .direct:
+                // Play the streaming URL directly — no composition involved.
                 assetToPlay = asset
-                statusText = "▶ Streaming original AVURLAsset directly (works correctly)"
+                statusText = "▶ Direct streaming — no composition (\(durationStr)s)"
+
+            case .streamingComposition:
+                // BUG PATH: Wrap the streaming asset in an AVMutableComposition.
+                // Even a no-op composition (full range, no trimming) causes audio
+                // to silently drop for assets served by certain CDNs on iOS 26.
+                assetToPlay = try buildComposition(videoTrack: videoTrack, audioTrack: audioTrack, duration: duration)
+                statusText = "▶ Streaming composition — audio may drop (\(durationStr)s)"
+
+            case .downloadThenCompose:
+                // PROOF: Same bytes, same composition code, but from a local file.
+                // Audio works — proving the bug is in the HTTP transport layer.
+                assetToPlay = try buildComposition(videoTrack: videoTrack, audioTrack: audioTrack, duration: duration)
+                statusText = "▶ Downloaded + composed locally — audio works (\(durationStr)s)"
             }
 
             let playerItem = AVPlayerItem(asset: assetToPlay)
@@ -127,7 +161,7 @@ final class CompositionPlayer: ObservableObject {
             startHealthCheck()
 
         } catch {
-            statusText = "Load error: \(error.localizedDescription)"
+            statusText = "Error: \(error.localizedDescription)"
         }
     }
 
@@ -138,6 +172,73 @@ final class CompositionPlayer: ObservableObject {
         } else {
             player.play()
             isPlaying = true
+        }
+    }
+
+    // MARK: - Composition builder
+
+    private func buildComposition(videoTrack: AVAssetTrack, audioTrack: AVAssetTrack, duration: CMTime) throws -> AVComposition {
+        let composition = AVMutableComposition()
+        let fullRange = CMTimeRange(start: .zero, end: duration)
+
+        if let compVideoTrack = composition.addMutableTrack(
+            withMediaType: .video,
+            preferredTrackID: kCMPersistentTrackID_Invalid
+        ) {
+            try compVideoTrack.insertTimeRange(fullRange, of: videoTrack, at: .zero)
+        }
+
+        if let compAudioTrack = composition.addMutableTrack(
+            withMediaType: .audio,
+            preferredTrackID: kCMPersistentTrackID_Invalid
+        ) {
+            try compAudioTrack.insertTimeRange(fullRange, of: audioTrack, at: .zero)
+        }
+
+        return composition.copy() as! AVComposition
+    }
+
+    // MARK: - Download helper
+
+    private enum DownloadProgress {
+        case downloading(bytesWritten: Int64, totalBytes: Int64)
+        case completed(URL)
+        case failed(Error)
+    }
+
+    /// Downloads a remote URL and yields progress events via AsyncStream.
+    /// This is nonisolated so the URLSession delegate callbacks can feed
+    /// the stream without blocking the main actor.
+    private nonisolated static func downloadWithProgress(_ remoteURL: URL) -> AsyncStream<DownloadProgress> {
+        AsyncStream { continuation in
+            let delegate = DownloadProgressDelegate(
+                onProgress: { bytesWritten, totalBytes in
+                    continuation.yield(.downloading(bytesWritten: bytesWritten, totalBytes: totalBytes))
+                },
+                onComplete: { result in
+                    switch result {
+                    case .success(let url):
+                        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("downloaded_video.mp4")
+                        try? FileManager.default.removeItem(at: destination)
+                        do {
+                            try FileManager.default.moveItem(at: url, to: destination)
+                            continuation.yield(.completed(destination))
+                        } catch {
+                            continuation.yield(.failed(error))
+                        }
+                    case .failure(let error):
+                        continuation.yield(.failed(error))
+                    }
+                    continuation.finish()
+                }
+            )
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            // Hold a strong reference to delegate via the continuation's onTermination
+            continuation.onTermination = { _ in
+                session.invalidateAndCancel()
+                _ = delegate
+            }
+            session.downloadTask(with: remoteURL).resume()
         }
     }
 
@@ -166,11 +267,13 @@ final class CompositionPlayer: ObservableObject {
             let audioEnabled = audioTracks.map { "enabled=\($0.isEnabled)" }.joined(separator: ", ")
 
             let isComp = self.player.currentItem?.asset is AVComposition
+            let isLocal = !(self.player.currentItem?.asset is AVURLAsset && !((self.player.currentItem?.asset as? AVURLAsset)?.url.isFileURL ?? true))
             print("""
             [HealthCheck] time=\(CMTimeGetSeconds(time).formatted(.number.precision(.fractionLength(1))))s \
             rate=\(self.player.rate) \
             timeCtrl=\(self.player.timeControlStatus.rawValue) \
             isComposition=\(isComp) \
+            isLocal=\(isLocal) \
             audioTracks=[\(audioEnabled)] \
             volume=\(audioSession.outputVolume) \
             category=\(audioSession.category.rawValue)
@@ -181,6 +284,40 @@ final class CompositionPlayer: ObservableObject {
     deinit {
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
+        }
+    }
+}
+
+// MARK: - Download progress delegate
+
+private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate {
+    let onProgress: (_ bytesWritten: Int64, _ totalBytes: Int64) -> Void
+    let onComplete: (Result<URL, Error>) -> Void
+
+    init(onProgress: @escaping (_ bytesWritten: Int64, _ totalBytes: Int64) -> Void,
+         onComplete: @escaping (Result<URL, Error>) -> Void) {
+        self.onProgress = onProgress
+        self.onComplete = onComplete
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        onProgress(totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        // Copy to a safe location before the system deletes the temp file
+        let safeCopy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        do {
+            try FileManager.default.copyItem(at: location, to: safeCopy)
+            onComplete(.success(safeCopy))
+        } catch {
+            onComplete(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            onComplete(.failure(error))
         }
     }
 }

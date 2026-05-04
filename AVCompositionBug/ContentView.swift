@@ -10,7 +10,7 @@ struct ContentView: View {
                 Text("AVMutableComposition Audio Bug")
                     .font(.headline)
 
-                Text("iOS 26 regression: wrapping a **streaming** video in an AVMutableComposition causes audio to silently drop out. Local/downloaded videos are unaffected.")
+                Text("iOS 26 regression: wrapping a streaming video from certain CDNs in an AVMutableComposition causes audio to silently drop out.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -40,38 +40,34 @@ struct ContentView: View {
                 }
                 .padding(.horizontal)
 
-                // Toggles
-                VStack(spacing: 12) {
-                    Toggle(isOn: $compositionPlayer.useComposition) {
-                        VStack(alignment: .leading) {
-                            Text("Use AVMutableComposition")
-                                .font(.subheadline.bold())
-                            Text(compositionPlayer.useComposition
-                                 ? "Tracks inserted into composition"
-                                 : "Original AVURLAsset played directly")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                // Playback mode picker
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Playback Mode")
+                        .font(.caption.bold())
+                    ForEach(PlaybackMode.allCases) { mode in
+                        Button {
+                            compositionPlayer.playbackMode = mode
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mode.rawValue)
+                                        .font(.subheadline)
+                                    Text(mode.subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if compositionPlayer.playbackMode == mode {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.blue)
+                                }
+                            }
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 10)
+                            .background(compositionPlayer.playbackMode == mode ? Color.blue.opacity(0.1) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
-                    }
-
-                    Toggle(isOn: $compositionPlayer.usePreciseTiming) {
-                        VStack(alignment: .leading) {
-                            Text("PreferPreciseDurationAndTiming")
-                                .font(.subheadline.bold())
-                            Text("AVURLAssetPreferPreciseDurationAndTimingKey")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: $compositionPlayer.useCustomHeaders) {
-                        VStack(alignment: .leading) {
-                            Text("Custom HTTP Headers")
-                                .font(.subheadline.bold())
-                            Text("AVURLAssetHTTPHeaderFieldsKey (private API)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal)
@@ -83,9 +79,16 @@ struct ContentView: View {
                             await compositionPlayer.loadAndPlay()
                         }
                     } label: {
-                        Label("Load & Play", systemImage: "play.circle.fill")
+                        if compositionPlayer.isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Loading…")
+                        } else {
+                            Label("Load & Play", systemImage: "play.circle.fill")
+                        }
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(compositionPlayer.isLoading)
 
                     Button {
                         compositionPlayer.togglePlayPause()
@@ -99,17 +102,13 @@ struct ContentView: View {
                 }
 
                 Text("""
-                Steps to reproduce:
-                1. Enter a progressive-download MP4 URL (default: Apple WWDC video)
-                2. Enable "Use AVMutableComposition" toggle
-                3. Tap "Load & Play" — audio drops out
-                4. Disable toggle, tap "Load & Play" again — audio works
+                Test all three modes with "Load & Play":
                 
-                Note: Bug only occurs with streaming (remote) MP4 assets.
-                Local/downloaded files play fine through a composition.
-                HLS (.m3u8) URLs will not work — use progressive MP4.
+                1. "Composition (streaming)" — audio drops ❌
+                2. "Direct" — same URL, no composition — audio works ✅
+                3. "Composition (download first)" — same bytes, same composition code, downloaded first — audio works ✅
                 
-                Check console for [HealthCheck] logs confirming all observable properties report healthy during the dropout.
+                Mode 3 is the key proof: the file content is identical. The only difference is that the asset is loaded from a local file instead of a remote URL. This proves the bug is in AVMutableComposition's HTTP data pipeline.
                 """)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
